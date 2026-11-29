@@ -87,6 +87,13 @@ python cli.py --datadir данные stop
 
 ## Tor и onion-ноды
 
+**Стартовая нода:** `pgjwlakfrbjb3iidnsp366i27t5yxiidltfg2fiswfbev32gkfavz6yd.onion:28333` — подключайтесь к ней, если других нод пока нет:
+
+```bash
+python node.py --datadir данные --connect pgjwlakfrbjb3iidnsp366i27t5yxiidltfg2fiswfbev32gkfavz6yd.onion:28333
+```
+
+
 Ничего настраивать не нужно: нода сама найдёт или скачает Tor (при первом запуске ~15 МБ, проверка SHA-256), поднимет скрытую службу и покажет ваш **onion-адрес** в консоли и в `<datadir>/onion-address.txt`.
 
 | Флаг | Что делает |
