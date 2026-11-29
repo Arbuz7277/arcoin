@@ -6,8 +6,8 @@ from consensus import check_proof_of_work
 from genesis import GENESIS_ADDRESS, make_genesis_block
 
 # Фиксируем хеш: любое случайное изменение формата или параметров сломает тест.
-GENESIS_HASH = "a61c7b492971ae3e0a5d4db1046ddc9a537dc3d060645ec3ee21fd07b48346d6"   # id (double SHA-256)
-GENESIS_POW_HASH = "00000dcd8e724e3d713e6342246483fd23a488c4b360d047b6fc28da553e1fcf"  # scrypt (генезис владельца: bits 0x1F000F00, nonce 100408)
+GENESIS_HASH = "c9a181c08ba3c2cabbe96320659d65e752abe6ff0d971ffe90d10412bec69637"   # id (double SHA-256)
+GENESIS_POW_HASH = "00002db1083081ee083baea0eccb898d629f7e23da3aef463723025ad154fd6e"  # scrypt (params: bits 0x1F00F000, nonce 53079)
 
 
 class GenesisTests(unittest.TestCase):

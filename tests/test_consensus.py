@@ -11,8 +11,7 @@ from consensus import (
     target_to_bits,
 )
 
-# Каноническая запись предела. GENESIS_BITS/POW_LIMIT_BITS владельца (0x1F000F00) — ненормализованный compact той же цели;
-# сам консенсус это принимает, но функции bits↔цель возвращают каноническую форму 0x1E0F0000 (см. DECISIONS.md).
+# Каноническая запись предела. GENESIS_BITS/POW_LIMIT_BITS (0x1F00F000) — compact той же цели, которую возвращает target_to_bits.
 LIMIT_BITS = target_to_bits(consensus.POW_LIMIT)
 EXPECTED = (params.RETARGET_INTERVAL - 1) * params.TARGET_BLOCK_TIME
 
@@ -23,8 +22,8 @@ class BitsTests(unittest.TestCase):
         self.assertEqual(target_to_bits(0xFFFF << (8 * 26)), 0x1D00FFFF)
 
     def test_pow_limit(self):
-        self.assertEqual(POW_LIMIT, 0x0F00 << (8 * 28))            # 0x1F000F00: цель сложности генезиса (выбор владельца)
-        self.assertEqual(target_to_bits(POW_LIMIT), 0x1E0F0000)   # каноническая запись той же цели
+        self.assertEqual(POW_LIMIT, 0x00F000 << (8 * 28))          # 0x1F00F000: цель сложности генезиса (params.GENESIS_BITS)
+        self.assertEqual(target_to_bits(POW_LIMIT), 0x1F00F000)   # каноническая запись той же цели
         self.assertEqual(target_to_bits(POW_LIMIT), LIMIT_BITS)
 
     def test_roundtrip(self):
