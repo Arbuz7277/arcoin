@@ -1,0 +1,12 @@
+# Единые переводы строк в репозитории
+* text=auto eol=lf
+
+*.py   text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+*.yml  text eol=lf
+
+# Бинарные файлы
+*.db   binary
+*.zip  binary
+*.png  binary

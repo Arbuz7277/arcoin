@@ -1,0 +1,70 @@
+# ===== Секреты и данные ноды — НИКОГДА не коммитить =====
+# Кошелёк, токен RPC, ключи, цепь, onion-служба
+wallet.json
+wallet*.json
+rpc.cookie
+identity.key
+private.key
+*.key
+chain.db
+chain.db-journal
+chain.db-wal
+chain.db-shm
+peers.json
+bans.json
+onion-address.txt
+
+# Папки данных (по умолчанию arcoin-data; в README — «данные»)
+arcoin-data/
+data/
+datadir/
+данные/
+tor-data/
+tor-bundle/
+tor.log
+
+# Сид-фразы и резервные копии на всякий случай
+*.seed
+*.mnemonic
+*.bak
+*.backup
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+ENV/
+
+# Тесты и покрытие
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# ===== Редакторы и ОС =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Архивы релизов (в репозитории не нужны)
+*.zip
