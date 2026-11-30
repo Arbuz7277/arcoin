@@ -1006,7 +1006,8 @@ async def _amain(args: argparse.Namespace) -> None:
         tor_mgr = TorManager(datadir, hs_local_port=node.onion_port, hs_port=args.port,
                              allow_download=not args.no_tor_download,
                              external_socks=_parse_hostport(args.tor_socks) if args.tor_socks else None,
-                             bridges=tuple(args.tor_bridge or ()), progress=lambda m: print(m, flush=True))
+                             bridges=tuple(args.tor_bridge or ()), auto_bridges=not args.no_auto_bridges,
+                             progress=lambda m: print(m, flush=True))
         tor_task = asyncio.create_task(_run_tor(node, tor_mgr, args, peers_after_tor))
     elif peers_after_tor:
         print("предупреждение: onion-адреса в --connect пропущены, т.к. Tor выключен (--tor off)")
@@ -1057,6 +1058,8 @@ def main() -> None:
                          "only: ВСЕ соединения через Tor, прямой порт не открывается, IP не раскрывается; off: без Tor")
     ap.add_argument("--no-tor-download", action="store_true", help="не скачивать Tor автоматически (использовать только найденный в системе)")
     ap.add_argument("--tor-socks", metavar="HOST:PORT", help="использовать уже запущенный Tor по этому SOCKS-адресу (своего onion-адреса не будет)")
+    ap.add_argument("--no-auto-bridges", action="store_true",
+                    help="не пробовать автоматически мосты из комплекта Tor, если Tor не подключается напрямую")
     ap.add_argument("--tor-bridge", action="append", metavar="СТРОКА", help="мост Tor (obfs4 и т.п.) для сетей, где Tor заблокирован; можно несколько раз")
     ap.add_argument("--mine", metavar="АДРЕС|wallet", help="майнить сразу: на адрес или на первый адрес кошелька")
     args = ap.parse_args()

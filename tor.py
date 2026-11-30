@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import platform
@@ -43,6 +44,15 @@ log = logging.getLogger("arcoin.tor")
 DIST_URLS = ("https://dist.torproject.org/torbrowser/", "https://archive.torproject.org/tor-package-archive/torbrowser/")
 MAX_DOWNLOAD = 150 * 1024 * 1024
 BOOTSTRAP_TIMEOUT = 240.0
+STALL_TIMEOUT = 90.0                      # Tor не продвинулся ни на процент — считаем сеть закрытой и идём к мостам
+BRIDGE_TIMEOUT = 150.0                    # на каждый набор мостов
+# Порядок автомостов (по ключам pt_config.json): быстрые и самые «обычные» — первыми.
+AUTO_BRIDGE_ORDER = ("obfs4", "webtunnel", "meek", "snowflake")
+MAX_BRIDGES_PER_SET = 10
+# Запасной набор не задаём: meek-azure больше не работает, а актуальные мосты есть только в pt_config.json комплекта.
+FALLBACK_BRIDGES: dict[str, tuple[str, ...]] = {}
+_LYREBIRD_TRANSPORTS = ("obfs4", "meek_lite", "webtunnel", "scramblesuit")
+_PT_BINARIES = {"snowflake": ("snowflake-client.exe", "snowflake-client"), "conjure": ("conjure-client.exe", "conjure-client")}
 EXTERNAL_SOCKS_PORTS = (9050, 9150)       # системный Tor / Tor Browser
 
 
@@ -187,6 +197,76 @@ def download_bundle(datadir: Path, progress: Callable[[str], None] = log.info) -
     return None
 
 
+
+# ------------------------------------------------------------------------------------------ мосты
+
+def _pt_dir(binary: Path) -> Path | None:
+    """Папка с pluggable transports рядом с бинарником Tor (Expert Bundle или Tor Browser)."""
+    for base in (binary.parent, binary.parent.parent, binary.parent.parent.parent):
+        for name in ("pluggable_transports", "PluggableTransports"):
+            d = base / name
+            if d.is_dir():
+                return d
+    return None
+
+
+def _pt_binary(binary: Path, transport: str) -> Path | None:
+    names = _PT_BINARIES.get(transport) or (("lyrebird.exe", "lyrebird", "obfs4proxy.exe", "obfs4proxy")
+                                            if transport in _LYREBIRD_TRANSPORTS else None)
+    if names is None:
+        return None
+    root = _pt_dir(binary) or binary.parent       # без папки транспортов ищем только рядом с tor (не обходим /usr целиком)
+    return _find_in_tree(root, names)
+
+
+def _collect_bridge_lists(obj: object, key: str = "") -> list[tuple[str, list[str]]]:
+    """Достаёт из произвольного JSON все списки строк-мостов вместе с ключом, под которым они лежат."""
+    out: list[tuple[str, list[str]]] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += _collect_bridge_lists(v, str(k))
+    elif isinstance(obj, list) and obj and all(isinstance(x, str) for x in obj):
+        lines = [x.strip() for x in obj if x.strip() and not x.lstrip().startswith("#")]
+        if lines:
+            out.append((key, lines))
+    return out
+
+
+def default_bridge_sets(binary: Path) -> list[tuple[str, tuple[str, ...]]]:
+    """Наборы мостов «по умолчанию» из комплекта Tor (``pt_config.json``), в порядке AUTO_BRIDGE_ORDER.
+
+    Берём только наборы, для которых рядом есть нужный транспорт (lyrebird / snowflake-client). Возвращает
+    ``[(имя, (строка_моста, …)), …]``; пусто, если мостов нет.
+    """
+    groups: list[tuple[str, list[str]]] = []
+    pt = _pt_dir(binary)
+    for cand in ([pt / "pt_config.json", pt.parent / "pt_config.json"] if pt else []) + [binary.parent / "pt_config.json"]:
+        try:
+            if cand.is_file():
+                groups = _collect_bridge_lists(json.loads(cand.read_text(encoding="utf-8")).get("bridges", {}))
+                if groups:
+                    break
+        except (OSError, ValueError, AttributeError):
+            continue
+    if not groups:
+        groups = [(k, list(v)) for k, v in FALLBACK_BRIDGES.items()]
+
+    def rank(name: str) -> int:
+        low = name.lower()
+        for i, w in enumerate(AUTO_BRIDGE_ORDER):
+            if w in low:
+                return i
+        return len(AUTO_BRIDGE_ORDER)
+
+    result: list[tuple[str, tuple[str, ...]]] = []
+    for name, lines in sorted(groups, key=lambda g: rank(g[0])):
+        usable = tuple(b for b in lines if b.split(None, 1)[0] in _PT_BINARIES or b.split(None, 1)[0] in _LYREBIRD_TRANSPORTS
+                       if _pt_binary(binary, b.split(None, 1)[0]) is not None)[:MAX_BRIDGES_PER_SET]
+        if usable:
+            result.append((name, usable))
+    return result
+
+
 # ------------------------------------------------------------------------------------------ запуск
 
 def _free_port() -> int:
@@ -216,12 +296,15 @@ class TorManager:
 
     def __init__(self, datadir: Path, *, hs_local_port: int | None = None, hs_port: int = params.DEFAULT_PORT,
                  allow_download: bool = True, external_socks: tuple[str, int] | None = None,
-                 bridges: tuple[str, ...] = (), progress: Callable[[str], None] = log.info) -> None:
-        self.datadir = Path(datadir)
+                 bridges: tuple[str, ...] = (), auto_bridges: bool = True,
+                 progress: Callable[[str], None] = log.info) -> None:
+        self.datadir = Path(datadir).resolve()     # Tor запускается с cwd=папка бинарника: относительные пути в torrc ломаются
         self.hs_local_port, self.hs_port = hs_local_port, hs_port
         self.allow_download = allow_download
         self.external_socks = external_socks
         self.bridges = tuple(b.strip() for b in bridges if b.strip())
+        self.auto_bridges = auto_bridges and not self.bridges      # свои мосты заданы — решает пользователь
+        self.bridge_used = ""                                       # какой набор сработал (для консоли/getinfo)
         self.progress = progress
         self.state = TorState()
         self._proc: asyncio.subprocess.Process | None = None
@@ -265,13 +348,16 @@ class TorManager:
     async def _use_external(self, candidates: list[tuple[str, int]], fail_note: str) -> TorState:
         for host, port in candidates:
             if await probe_socks(host, port):
+                why = f"свой Tor не запустился: {fail_note}" if fail_note else "свой Tor не запускался"
                 self.state = TorState(socks=(host, port), onion=None, source="external",
-                                      note="используется уже запущенный Tor (только исходящие соединения)")
+                                      note=f"внешний Tor на {port}; {why}")
                 return self.state
         self.state = TorState(note=fail_note)
         return self.state
 
-    def _torrc(self, socks_port: int, data_dir: Path, binary: Path, *, pow_defense: bool) -> str:
+    def _torrc(self, socks_port: int, data_dir: Path, binary: Path, *, pow_defense: bool,
+               bridges: tuple[str, ...] | None = None) -> str:
+        bridges = self.bridges if bridges is None else bridges
         hs_dir = self.datadir / "tor-data" / "hs"
         lines = [
             f"DataDirectory {data_dir.as_posix()}",
@@ -286,18 +372,92 @@ class TorManager:
                       "HiddenServiceMaxStreams 64"]
             if pow_defense:
                 lines.append("HiddenServicePoWDefensesEnabled 1")
-        if self.bridges:
-            pt = _find_in_tree(binary.parent.parent if binary.parent.parent.exists() else binary.parent,
-                               ("lyrebird.exe", "lyrebird", "obfs4proxy.exe", "obfs4proxy"))
+        if bridges:
             lines.append("UseBridges 1")
-            if pt:
-                lines.append(f"ClientTransportPlugin obfs4,meek_lite,webtunnel exec {pt.as_posix()}")
-            lines += [f"Bridge {b}" for b in self.bridges]
+            transports = sorted({b.split(None, 1)[0] for b in bridges})
+            lyre = [t for t in transports if t in _LYREBIRD_TRANSPORTS]
+            if lyre:
+                pt = _pt_binary(binary, lyre[0])
+                if pt:
+                    lines.append(f"ClientTransportPlugin {','.join(lyre)} exec {pt.as_posix()}")
+            for t in transports:
+                if t in _PT_BINARIES:
+                    pt = _pt_binary(binary, t)
+                    if pt:
+                        lines.append(f"ClientTransportPlugin {t} exec {pt.as_posix()}")
+            lines += [f"Bridge {b}" for b in bridges]
         return "\n".join(lines) + "\n"
 
+    def _remembered_bridge(self) -> str:
+        try:
+            return (self.datadir / "tor-auto-bridge.txt").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _remember_bridge(self, name: str) -> None:
+        f = self.datadir / "tor-auto-bridge.txt"
+        try:
+            if name:
+                f.write_text(name + "\n", encoding="utf-8")
+            elif f.exists():
+                f.unlink()
+        except OSError:
+            pass
+
     async def _launch(self, binary: Path) -> TorState:
+        """Запуск Tor. Напрямую (или со своими мостами); если сеть Tor не отвечает — автомосты из комплекта Tor."""
+        sets: list[tuple[str, tuple[str, ...]]] = default_bridge_sets(binary) if self.auto_bridges else []
+        plan: list[tuple[str, tuple[str, ...]]] = []
+        remembered = self._remembered_bridge()
+        if remembered:                                   # в прошлый раз помог этот набор — начинаем с него
+            for item in sets:
+                if item[0] == remembered:
+                    plan.append(item)
+                    sets.remove(item)
+                    break
+        plan.append(("напрямую" if not self.bridges else "свои мосты", self.bridges))
+        if self.auto_bridges and not sets:
+            pt = _pt_dir(binary)
+            self.progress("Tor: встроенные мосты недоступны — в комплекте нет транспортов "
+                          f"(lyrebird/snowflake-client). Папка: {pt or 'pluggable_transports не найдена'}")
+        direct_done = False
+        tried: list[str] = []
+        state = TorState(note="неизвестная ошибка")
+        while plan:
+            label, bridges = plan.pop(0)
+            if bridges and not self.bridges:
+                self.progress(f"Tor: пробую мосты ({label})…")
+            timeout = BRIDGE_TIMEOUT if (bridges and not self.bridges) else BOOTSTRAP_TIMEOUT
+            state, stalled = await self._launch_once(binary, bridges, timeout)
+            if state.socks:
+                if bridges and not self.bridges:
+                    self.bridge_used = label
+                    self._remember_bridge(label)
+                    self.progress(f"Tor: подключился через мосты ({label})")
+                    state.note = (f"через мост {label}; " + state.note).rstrip("; ")
+                elif not bridges and remembered:
+                    self._remember_bridge("")            # напрямую снова работает — запоминание не нужно
+                return state
+            tried.append(label)
+            if not stalled:
+                return state                             # Tor упал по другой причине — мосты тут не помогут
+            if not bridges:
+                direct_done = True
+            if direct_done and sets and not any(i for i in plan if i[1]):
+                plan.extend(sets)
+                sets = []
+                self.progress("Tor: напрямую не получилось (сеть закрыта?) — пробую мосты из комплекта Tor")
+        if self.auto_bridges and len(tried) > 1:
+            state = TorState(note=f"Tor не подключился ни напрямую, ни через автомосты ({', '.join(tried)}); "
+                                  "задайте свои мосты через --tor-bridge (bridges.torproject.org)")
+        elif self.auto_bridges and not sets and len(tried) == 1:
+            state = TorState(note=state.note + " Встроенных мостов не найдено — задайте их через --tor-bridge")
+        return state
+
+    async def _launch_once(self, binary: Path, bridges: tuple[str, ...], timeout: float) -> tuple[TorState, bool]:
+        """Один запуск Tor. Возвращает (состояние, «завис ли bootstrap»); зависание — единственный случай, когда имеет смысл пробовать мосты."""
         data_dir = self.datadir / "tor-data" / "state"
-        pow_defense, last_note = True, "неизвестная ошибка"
+        pow_defense, last_note, stalled = True, "неизвестная ошибка", False
         for _attempt in range(3):
             data_dir.mkdir(parents=True, exist_ok=True)
             if os.name == "posix":
@@ -305,36 +465,43 @@ class TorManager:
                 os.chmod(data_dir, 0o700)
             socks_port = _free_port()
             rc = self.datadir / "torrc"
-            rc.write_text(self._torrc(socks_port, data_dir, binary, pow_defense=pow_defense), encoding="utf-8")
+            rc.write_text(self._torrc(socks_port, data_dir, binary, pow_defense=pow_defense, bridges=bridges), encoding="utf-8")
             logf = self.datadir / "tor.log"
             logf.write_text("", encoding="utf-8")
             kwargs: dict = {}
             if os.name == "nt":
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
             self.progress("Tor: запускаю (первый запуск занимает до минуты)…")
-            self._proc = await asyncio.create_subprocess_exec(
-                str(binary), "-f", str(rc), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL, cwd=str(binary.parent), **kwargs)
-            percent, deadline = -1, asyncio.get_running_loop().time() + BOOTSTRAP_TIMEOUT
-            text = ""
+            errf = self.datadir / "tor-stderr.log"
+            with open(errf, "wb") as err_out:
+                self._proc = await asyncio.create_subprocess_exec(
+                    str(binary), "-f", str(rc), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=err_out, cwd=str(binary.parent), **kwargs)
+            loop = asyncio.get_running_loop()
+            percent, started = -1, loop.time()
+            deadline, last_change = started + timeout, started
+            text, timed_out = "", False
             while True:
                 await asyncio.sleep(0.5)
                 text = logf.read_text(encoding="utf-8", errors="replace") if logf.exists() else ""
                 found = re.findall(r"Bootstrapped (\d+)%", text)
                 if found and int(found[-1]) != percent:
-                    percent = int(found[-1])
+                    percent, last_change = int(found[-1]), loop.time()
                     if percent in (10, 50, 80, 100):
                         self.progress(f"Tor: подключение {percent}%")
                 if percent >= 100:
                     break
                 if self._proc.returncode is not None:
                     break
-                if asyncio.get_running_loop().time() > deadline:
+                now = loop.time()
+                if now > deadline or now - last_change > STALL_TIMEOUT:
+                    timed_out = True
                     break
             if percent >= 100 and self._proc.returncode is None:
                 onion = await self._read_onion()
                 note = "" if onion or not self.hs_local_port else "служба onion не поднялась (только исходящие)"
-                return TorState(socks=("127.0.0.1", socks_port), onion=onion, source="own", note=note)
+                return TorState(socks=("127.0.0.1", socks_port), onion=onion, source="own", note=note), False
+            exit_code = self._proc.returncode
             await self.stop()
             low = text.lower()
             if "unknown option" in low and pow_defense and "powdefenses" in low:
@@ -344,13 +511,22 @@ class TorManager:
                 data_dir = self.datadir / "tor-data" / f"state-{os.getpid()}"     # прошлый Tor ещё держит папку
                 continue
             errors = [ln for ln in text.splitlines() if "[err]" in ln]
+            try:
+                err_tail = errf.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1:]
+            except (OSError, IndexError):
+                err_tail = []
             if errors:
                 last_note = errors[-1].split("]", 1)[-1].strip()
+            elif exit_code not in (None, 0) or err_tail:
+                last_note = (f"Tor ({binary}) завершился сразу, код {exit_code}"
+                             + (f": {err_tail[0]}" if err_tail else "") + f" — подробности в {errf}")
             else:
-                last_note = (f"сеть Tor не ответила за {int(BOOTSTRAP_TIMEOUT)} с (дошло до {max(percent, 0)}%); "
+                last_note = (f"сеть Tor не ответила (дошло до {max(percent, 0)}%); "
                              "возможно, она заблокирована — укажите мосты через --tor-bridge")
+            # мосты уместны, только если Tor жив и просто не достучался до сети (не упал, не ошибка конфигурации)
+            stalled = timed_out and exit_code is None and not errors
             break
-        return TorState(note=last_note)
+        return TorState(note=last_note), stalled
 
     async def _read_onion(self) -> str | None:
         f = self.datadir / "tor-data" / "hs" / "hostname"
@@ -372,7 +548,9 @@ def describe(state: TorState, port: int) -> str:
         return f"Tor недоступен: {state.note}. Нода работает без него."
     if state.onion:
         return f"Tor готов. Ваш onion-адрес: {state.onion}:{port} (друзьям: --connect {state.onion}:{port})"
+    if state.source == "external":
+        return f"Tor готов, но только внешний и только исходящие соединения ({state.note}). Onion-адрес недоступен."
     return "Tor готов (только исходящие соединения" + (f"; {state.note}" if state.note else "") + ")"
 
 
-__all__ = ["TorManager", "TorState", "find_tor_binary", "download_bundle", "probe_socks", "describe"]
+__all__ = ["TorManager", "TorState", "find_tor_binary", "download_bundle", "probe_socks", "describe", "default_bridge_sets"]
